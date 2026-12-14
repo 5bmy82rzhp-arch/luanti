@@ -9,29 +9,190 @@ jobs:
     steps:
     - uses: actions/checkout@v4
 
-    # Установка зависимостей для сборки (gettext нужен для переводов)
+    # Установка зависимостей
     - name: Install deps
       run: |
         sudo apt-get update
         sudo apt-get install -y --no-install-recommends gettext
 
-    # Установка JDK 17 (требуется для Gradle)
+    # JDK 17 для Gradle
     - name: Set up JDK 17
       uses: actions/setup-java@v4
       with:
         distribution: 'temurin'
         java-version: '17'
 
-    # Меняем applicationId, чтобы приложение не конфликтовало с официальным Luanti
+    # Меняем applicationId (чтобы не конфликтовало с официальным Luanti)
     - name: Change applicationId
       run: |
         sed -i "s/applicationId 'net.minetest.minetest'/applicationId 'net.minetest.minetest.cheat'/" android/app/build.gradle
 
-    # Синхронно меняем fileprovider (иначе будет конфликт при установке)
+    # Меняем fileprovider (синхронно)
     - name: Change fileprovider
       run: |
         sed -i 's/net.minetest.minetest.fileprovider/net.minetest.minetest.cheat.fileprovider/g' android/app/src/main/AndroidManifest.xml
         sed -i 's/net.minetest.minetest.fileprovider/net.minetest.minetest.cheat.fileprovider/g' android/app/src/main/java/net/minetest/minetest/GameActivity.java
+
+    # ===== ПАТЧ ИСХОДНИКОВ: добавляем кнопку и меню скриптов =====
+    - name: Patch sources for Script Menu
+      run: |
+        python3 - <<'PY'
+        import re, pathlib
+
+        # 1. Создаём заголовок и реализацию меню скриптов
+        h = pathlib.Path("src/gui/guiScriptMenu.h")
+        h.write_text(r'''
+#pragma once
+
+#include "irrlichttypes_extrabloated.h"
+#include "guiBase.h"
+#include <string>
+#include <vector>
+
+class GUIScriptMenu : public GUIFormSpecMenu {
+public:
+    GUIScriptMenu(gui::IGUIEnvironment* env, gui::IGUIElement* parent,
+                  s32 id, const core::rect<s32>& rect,
+                  const std::string& script_dir);
+    virtual bool OnEvent(const SEvent& event) override;
+
+private:
+    std::string m_script_dir;
+    std::vector<std::string> m_scripts;
+    gui::IGUIListBox* m_list = nullptr;
+    gui::IGUIButton* m_run = nullptr;
+    gui::IGUIButton* m_close = nullptr;
+    std::string m_selected;
+    void refresh();
+};
+''', encoding="utf-8")
+
+        cpp = pathlib.Path("src/gui/guiScriptMenu.cpp")
+        cpp.write_text(r'''
+#include "guiScriptMenu.h"
+#include "client/client.h"
+#include "filesys.h"
+#include "util/string.h"
+
+GUIScriptMenu::GUIScriptMenu(gui::IGUIEnvironment* env, gui::IGUIElement* parent,
+                             s32 id, const core::rect<s32>& rect,
+                             const std::string& script_dir)
+    : GUIFormSpecMenu(env, parent, id, rect), m_script_dir(script_dir)
+{
+    setText(L"Scripts");
+
+    auto r = rect;
+    m_list = env->addListBox(
+        core::rect<s32>(r.UpperLeftCorner.X + 10, r.UpperLeftCorner.Y + 30,
+                        r.LowerRightCorner.X - 10, r.LowerRightCorner.Y - 50),
+        this, -1, true);
+
+    m_run = env->addButton(
+        core::rect<s32>(r.UpperLeftCorner.X + 10, r.LowerRightCorner.Y - 45,
+                        r.UpperLeftCorner.X + 110, r.LowerRightCorner.Y - 15),
+        this, 1001, L"Run");
+
+    m_close = env->addButton(
+        core::rect<s32>(r.LowerRightCorner.X - 110, r.LowerRightCorner.Y - 45,
+                        r.LowerRightCorner.X - 10, r.LowerRightCorner.Y - 15),
+        this, 1002, L"Close");
+
+    refresh();
+}
+
+void GUIScriptMenu::refresh()
+{
+    m_list->clear();
+    m_scripts.clear();
+    std::vector<fs::DirListItem> list;
+    fs::GetDirListing(m_script_dir, &list);
+    for (const auto& item : list) {
+        if (item.m_name.ends_with(".lua")) {
+            m_scripts.push_back(item.m_name);
+            m_list->addItem(utf8_to_wide(item.m_name).c_str());
+        }
+    }
+}
+
+bool GUIScriptMenu::OnEvent(const SEvent& event)
+{
+    if (event.EventType == EET_GUI_EVENT) {
+        if (event.GUIEvent.EventType == gui::EGET_BUTTON_CLICKED) {
+            s32 id = event.GUIEvent.Caller->getID();
+            if (id == 1001) {
+                s32 sel = m_list->getSelected();
+                if (sel >= 0 && sel < (s32)m_scripts.size()) {
+                    m_selected = m_scripts[sel];
+                    // Отправляем команду на сервер
+                    if (auto* client = getClient()) {
+                        client->sendChatMessage("/runscript " + m_selected);
+                    }
+                }
+                return true;
+            }
+            if (id == 1002) {
+                setVisible(false);
+                return true;
+            }
+        }
+        if (event.GUIEvent.EventType == gui::EGET_LISTBOX_CHANGED) {
+            s32 sel = m_list->getSelected();
+            if (sel >= 0 && sel < (s32)m_scripts.size())
+                m_selected = m_scripts[sel];
+            return true;
+        }
+    }
+    return GUIFormSpecMenu::OnEvent(event);
+}
+''', encoding="utf-8")
+
+        # 2. Регистрируем кнопку в game.cpp (Android) и горячую клавишу F6 (ПК)
+        game = pathlib.Path("src/game.cpp")
+        text = game.read_text(encoding="utf-8")
+
+        # подключаем заголовок
+        if '#include "gui/guiScriptMenu.h"' not in text:
+            text = text.replace('#include "gui/guiFormSpecMenu.h"',
+                                '#include "gui/guiFormSpecMenu.h"\n#include "gui/guiScriptMenu.h"')
+
+        # добавляем поле в класс Game (в private)
+        if 'GUIScriptMenu* m_script_menu' not in text:
+            text = text.replace('class Game {',
+                                'class Game {\n    GUIScriptMenu* m_script_menu = nullptr;')
+
+        # добавляем кнопку для Android в createGUI
+        marker = 'gui::IGUIEnvironment* guienv = m_device->getGUIEnvironment();'
+        if marker in text and 'Scripts' not in text:
+            text = text.replace(marker, marker + '''
+    if (isAndroid()) {
+        gui::IGUIButton* btn = guienv->addButton(
+            core::rect<s32>(10, 10, 120, 50), nullptr, 2001, L"Scripts");
+    }
+''')
+
+        # обработка F6 и кнопки
+        marker2 = 'bool Game::OnEvent(const SEvent& event)'
+        if marker2 in text and 'KEY_F6' not in text:
+            text = text.replace(marker2, marker2 + '''
+{
+    if (event.EventType == EET_KEY_INPUT_EVENT && event.KeyInput.PressedDown) {
+        if (event.KeyInput.Key == KEY_F6) {
+            if (!m_script_menu) {
+                std::string dir = porting::getDataPath("scripts") + DIR_DELIM;
+                m_script_menu = new GUIScriptMenu(
+                    guienv, guienv->getRootGUIElement(), 2100,
+                    core::rect<s32>(100, 100, 500, 400), dir);
+            }
+            m_script_menu->setVisible(!m_script_menu->isVisible());
+            return true;
+        }
+    }
+    return false;
+}
+''')
+
+        game.write_text(text, encoding="utf-8")
+        PY
 
     # Собираем debug APK (автоматически подписывается debug-ключом)
     - name: Build Debug APK
@@ -39,7 +200,7 @@ jobs:
         cd android
         ./gradlew app:assembleDebug
 
-    # Загружаем готовый APK как артефакт
+    # Загружаем готовый APK
     - name: Upload APK
       uses: actions/upload-artifact@v4
       with:
