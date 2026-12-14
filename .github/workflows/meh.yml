@@ -126,7 +126,7 @@ jobs:
         }
         ''', encoding="utf-8")
 
-        game = pathlib.Path("src/game.cpp")
+        game = pathlib.Path("src/client/game.cpp")
         text = game.read_text(encoding="utf-8")
         if '#include "gui/guiScriptMenu.h"' not in text:
             text = text.replace('#include "gui/guiFormSpecMenu.h"',
